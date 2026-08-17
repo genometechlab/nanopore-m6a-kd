@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""
-Annotate_with_Gencode.py — annotate modkit pileup BED rows with GENCODE features.
+"""Annotate an FP-corrected modkit bedMethyl with GENCODE features.
 
-Polars-native implementation. The interval-overlap join + priority pick is one
-query plan executed in Rust across every core; no per-row Python loops.
+One output row per input site, keeping the highest-priority overlapping
+feature.
 
-For a 270M-row input on a 64-core node, expect runtime in the 5-15 minute
-range with peak memory around 5-10 GB.
+Priority order: start_codon < stop_codon < 5'UTR < 3'UTR < CDS < exon.
+start_codon and stop_codon outrank CDS, so a site inside either is labelled
+as the codon and does not appear in the CDS count.
 
-Requirements:
-    polars >= 1.10  (stable join_where with interval predicates)
-    pyarrow         (parquet read/write for the GTF cache)
-
-Output schema (TSV with header):
+Output columns:
     chrom, start, end, mod, score, strand,
     n_valid_cov, mod_percent, n_mod, n_canon, fp_adjusted_mod_percent,
     feature_type, gene_id, gene_name, transcript_id,
     feature_start, feature_end
+
+Requires polars >= 1.10 for join_where with interval predicates.
 """
 
 from __future__ import annotations
@@ -24,14 +22,16 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import traceback
 from pathlib import Path
 
 import polars as pl
 
-# ---------------------------------------------------------------------------
-# GTF parsing
-# ---------------------------------------------------------------------------
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config
 
+
+# GTF parsing
 FEATURE_PRIORITY = {
     "start_codon": 0,
     "stop_codon": 1,
@@ -40,8 +40,11 @@ FEATURE_PRIORITY = {
     "CDS": 4,
     "exon": 5,
 }
-DEFAULT_PRIORITY = 99
 GTF_FEATURES_OF_INTEREST = {"exon", "CDS", "UTR", "start_codon", "stop_codon"}
+
+# Bump when the parsing logic changes. Priority is applied after loading, so
+# reordering FEATURE_PRIORITY does not require a new cache.
+CACHE_VERSION = "v4"
 
 
 def _parse_attrs(attr_string: str) -> dict[str, str]:
@@ -59,14 +62,9 @@ def _parse_attrs(attr_string: str) -> dict[str, str]:
 
 
 def build_features_df(gtf_file: str) -> pl.DataFrame:
-    """Two-pass GTF read producing a polars DataFrame of features.
-
-    Pass 1: collect CDS bounds per transcript (for 5'/3' UTR labeling).
-    Pass 2: collect feature rows; convert to a DataFrame in one shot.
-
-    Cached as parquet so subsequent runs skip parsing entirely.
-    """
-    print(f"Pass 1: collecting CDS bounds from {gtf_file}", file=sys.stderr)
+    """Two-pass GTF read. Pass 1 collects CDS bounds per transcript so bare
+    'UTR' records can be labelled 5' or 3'; pass 2 collects the features."""
+    print(f"pass 1: CDS bounds from {gtf_file}", file=sys.stderr)
     cds_min: dict[str, int] = {}
     cds_max: dict[str, int] = {}
     with open(gtf_file) as f:
@@ -76,18 +74,15 @@ def build_features_df(gtf_file: str) -> pl.DataFrame:
             fields = line.split("\t", 9)
             if len(fields) < 9 or fields[2] != "CDS":
                 continue
-            attrs = _parse_attrs(fields[8])
-            tx = attrs.get("transcript_id")
+            tx = _parse_attrs(fields[8]).get("transcript_id")
             if not tx:
                 continue
-            start = int(fields[3]) - 1
-            end = int(fields[4])
-            cds_min[tx] = start if tx not in cds_min else min(cds_min[tx], start)
-            cds_max[tx] = end if tx not in cds_max else max(cds_max[tx], end)
-    print(f"  collected CDS bounds for {len(cds_min):,} transcripts",
-          file=sys.stderr)
+            start, end = int(fields[3]) - 1, int(fields[4])
+            cds_min[tx] = min(cds_min.get(tx, start), start)
+            cds_max[tx] = max(cds_max.get(tx, end), end)
+    print(f"  {len(cds_min):,} transcripts with CDS", file=sys.stderr)
 
-    print(f"Pass 2: collecting features from {gtf_file}", file=sys.stderr)
+    print(f"pass 2: features from {gtf_file}", file=sys.stderr)
     chroms: list[str] = []
     fstarts: list[int] = []
     fends: list[int] = []
@@ -107,8 +102,7 @@ def build_features_df(gtf_file: str) -> pl.DataFrame:
             ftype = fields[2]
             if ftype not in GTF_FEATURES_OF_INTEREST:
                 continue
-            start = int(fields[3]) - 1
-            end = int(fields[4])
+            start, end = int(fields[3]) - 1, int(fields[4])
             if end <= start:
                 continue
             strand = fields[6]
@@ -117,15 +111,14 @@ def build_features_df(gtf_file: str) -> pl.DataFrame:
 
             if ftype == "UTR":
                 cmin = cds_min.get(tx)
-                cmax = cds_max.get(tx)
-                if cmin is None or cmax is None:
+                if cmin is None or strand not in ("+", "-"):
                     continue
+                # Genomically left of the CDS is 5' on the plus strand and
+                # 3' on the minus strand.
                 if strand == "+":
                     label = "five_prime_UTR" if end <= cmin else "three_prime_UTR"
-                elif strand == "-":
-                    label = "three_prime_UTR" if end <= cmin else "five_prime_UTR"
                 else:
-                    continue
+                    label = "three_prime_UTR" if end <= cmin else "five_prime_UTR"
             else:
                 label = ftype
 
@@ -147,135 +140,95 @@ def build_features_df(gtf_file: str) -> pl.DataFrame:
             "gene_id": gids,
             "gene_name": gnames,
             "transcript_id": txids,
-            "strand_feat": strands,  # renamed to avoid collision with bed.strand at join
+            "strand_feat": strands,
         },
         schema={
-            "chrom": pl.Utf8,
+            "chrom": pl.String,
             "feature_start": pl.Int64,
             "feature_end": pl.Int64,
-            "feature_type": pl.Utf8,
-            "gene_id": pl.Utf8,
-            "gene_name": pl.Utf8,
-            "transcript_id": pl.Utf8,
-            "strand_feat": pl.Utf8,
+            "feature_type": pl.String,
+            "gene_id": pl.String,
+            "gene_name": pl.String,
+            "transcript_id": pl.String,
+            "strand_feat": pl.String,
         },
-    ).with_columns(
-        pl.col("feature_type")
-        .replace_strict(FEATURE_PRIORITY, default=DEFAULT_PRIORITY)
-        .cast(pl.Int8)
-        .alias("priority")
     )
 
-    print(f"  loaded {df.height:,} features across "
-          f"{df['chrom'].n_unique()} chromosomes", file=sys.stderr)
-    for row in df.group_by("feature_type").len().sort("feature_type").iter_rows():
-        label, n = row
-        print(f"  {label:18s} {n:>12,}", file=sys.stderr)
+    print(f"  {df.height:,} features on {df['chrom'].n_unique()} contigs",
+          file=sys.stderr)
+    for label, n in df.group_by("feature_type").len().sort("feature_type").iter_rows():
+        print(f"    {label:18s} {n:>12,}", file=sys.stderr)
     return df
 
 
-# ---------------------------------------------------------------------------
-# Input layout
-# ---------------------------------------------------------------------------
+def add_priority(features: pl.DataFrame) -> pl.DataFrame:
+    """Attach the priority column. Applied after cache load so the cache
+    never carries a stale priority mapping."""
+    unknown = set(features["feature_type"].unique()) - set(FEATURE_PRIORITY)
+    if unknown:
+        raise ValueError(f"feature types with no priority assigned: {sorted(unknown)}")
+    return features.with_columns(
+        pl.col("feature_type").replace_strict(FEATURE_PRIORITY).cast(pl.Int8).alias("priority")
+    )
 
-MODKIT_REQUIRED_COLS = 18
 
-BED_COLS_FULL = [
-    "chrom", "start", "end", "mod", "score", "strand",
-    "thick_start", "thick_end", "color",
-    "n_valid_cov", "mod_percent",
-    "n_mod", "n_canon", "n_other_mod", "n_delete", "n_fail",
-    "n_diff", "n_no_call",
-    "fp_adjusted_mod_percent",
-]
-BED_DTYPES_FULL = {
-    "chrom":                   pl.Utf8,
-    "start":                   pl.Int64,
-    "end":                     pl.Int64,
-    "mod":                     pl.Utf8,
-    "score":                   pl.Int32,
-    "strand":                  pl.Utf8,
-    "thick_start":             pl.Int64,
-    "thick_end":               pl.Int64,
-    "color":                   pl.Utf8,
-    "n_valid_cov":             pl.Int32,
-    "mod_percent":             pl.Float32,
-    "n_mod":                   pl.Int32,
-    "n_canon":                 pl.Int32,
-    "n_other_mod":             pl.Int32,
-    "n_delete":                pl.Int32,
-    "n_fail":                  pl.Int32,
-    "n_diff":                  pl.Int32,
-    "n_no_call":               pl.Int32,
-    "fp_adjusted_mod_percent": pl.Float32,
-}
 
+# Input
 KEEP_BED_COLS = [
     "chrom", "start", "end", "mod", "score", "strand",
     "n_valid_cov", "mod_percent", "n_mod", "n_canon",
     "fp_adjusted_mod_percent",
 ]
 
-OUTPUT_HEADER = [
-    "chrom", "start", "end", "mod", "score", "strand",
-    "n_valid_cov", "mod_percent", "n_mod", "n_canon", "fp_adjusted_mod_percent",
+SITE_KEYS = ["chrom", "start", "strand", "mod"]
+
+OUTPUT_HEADER = KEEP_BED_COLS + [
     "feature_type", "gene_id", "gene_name", "transcript_id",
     "feature_start", "feature_end",
 ]
 
 
-def _detect_input_layout(bed_path: str) -> tuple[list[str], dict, bool]:
-    """Peek at the first non-comment line; return column list and dtypes."""
-    with open(bed_path) as f:
-        for line in f:
-            if not line.startswith("#"):
-                first = line
-                break
-        else:
-            raise ValueError(f"{bed_path}: file is empty or all comments")
-    fields = first.rstrip("\n").split("\t")
-    n = len(fields)
-    if n < MODKIT_REQUIRED_COLS:
+def scan_bed(bed_path: str) -> pl.LazyFrame:
+    """Scan an FP-corrected bedMethyl. Raises on a raw modkit pileup rather
+    than filling fp_adjusted_mod_percent with nulls and continuing."""
+    n = config.bed_column_count(bed_path)
+    if n == config.MODKIT_N_COLUMNS:
         raise ValueError(
-            f"{bed_path}: expected ≥{MODKIT_REQUIRED_COLS} tab-separated columns "
-            f"(modkit pileup BED), found {n}. First line: {first[:200]!r}"
+            f"{bed_path}: {n} columns, so this is a raw modkit pileup. "
+            "Run IVT_fp_correction.py on it first."
         )
-    if fields[5] not in ("+", "-"):
+    if n != config.BED_N_COLUMNS:
         raise ValueError(
-            f"{bed_path}: column 6 (strand) is {fields[5]!r}, expected '+' or '-'. "
-            "Re-export with the modkit-native column order."
+            f"{bed_path}: expected {config.BED_N_COLUMNS} columns, found {n}."
         )
-    has_fp_col = n > MODKIT_REQUIRED_COLS
-    if has_fp_col:
-        return BED_COLS_FULL, BED_DTYPES_FULL, True
-    cols = BED_COLS_FULL[:-1]
-    dtypes = {k: BED_DTYPES_FULL[k] for k in cols}
-    return cols, dtypes, False
+
+    with open(bed_path) as fh:
+        strand = fh.readline().rstrip("\n").split("\t")[5]
+    if strand not in ("+", "-"):
+        raise ValueError(
+            f"{bed_path}: column 6 is {strand!r}, expected '+' or '-'. "
+            "The columns are not in modkit-native order."
+        )
+
+    return pl.scan_csv(
+        bed_path,
+        separator="\t",
+        has_header=False,
+        new_columns=config.BED_COLUMNS,
+        schema_overrides=config.bed_dtypes(),
+        low_memory=True,
+    ).select(KEEP_BED_COLS)
 
 
-# ---------------------------------------------------------------------------
+
 # Annotation
-# ---------------------------------------------------------------------------
-
-def annotate_one_chrom(
-    bed_chunk: pl.LazyFrame,
-    features_chrom: pl.DataFrame,
-) -> pl.LazyFrame:
-    """Annotate one chromosome's BED rows against that chromosome's features.
-
-    Query plan:
-      1. For each strand, join_where bed[strand=s] with features[strand=s]
-         on start ∈ [feature_start, feature_end). Pure-interval joins without
-         the strand equality predicate are simpler for polars to plan and
-         typically faster.
-      2. concat per-strand results.
-      3. sort by (input key, priority, feature_start) so the highest-priority
-         feature for each input row is first.
-      4. group_by (chrom, start, strand, mod) and take .first().
-
-    Polars runs this multithreaded in Rust.
+def annotate_one_chrom(bed_chunk: pl.LazyFrame,
+                       features_chrom: pl.DataFrame) -> pl.DataFrame:
     """
-    parts: list[pl.LazyFrame] = []
+    Annotate one chromosome. Interval-joins per strand, then keeps the
+    highest-priority feature per site.
+    """
+    parts = []
     for s in ("+", "-"):
         feat_s = features_chrom.filter(pl.col("strand_feat") == s).lazy()
         bed_s = bed_chunk.filter(pl.col("strand") == s)
@@ -286,159 +239,100 @@ def annotate_one_chrom(
                 & (pl.col("start") < pl.col("feature_end")),
             )
         )
-    joined = pl.concat(parts, how="diagonal")
 
-    annotated = (
-        joined
-        .sort(["chrom", "start", "strand", "mod", "priority", "feature_start"])
-        .group_by(["chrom", "start", "strand", "mod"], maintain_order=False)
-        .agg(
-            pl.col("end").first(),
-            pl.col("score").first(),
-            pl.col("n_valid_cov").first(),
-            pl.col("mod_percent").first(),
-            pl.col("n_mod").first(),
-            pl.col("n_canon").first(),
-            pl.col("fp_adjusted_mod_percent").first(),
-            pl.col("feature_type").first(),
-            pl.col("gene_id").first(),
-            pl.col("gene_name").first(),
-            pl.col("transcript_id").first(),
-            pl.col("feature_start").first(),
-            pl.col("feature_end").first(),
-        )
+    return (
+        pl.concat(parts, how="diagonal")
+        .sort(SITE_KEYS + ["priority", "feature_start", "transcript_id", "gene_id"])
+        .unique(subset=SITE_KEYS, keep="first", maintain_order=True)
         .select(OUTPUT_HEADER)
+        .collect()
     )
-    return annotated
 
 
 def annotate_file(in_path: str, features: pl.DataFrame, out_path: str) -> None:
-    """Annotate a modkit BED, writing a header-bearing TSV to out_path.
+    print(f"\n-> {in_path}", file=sys.stderr)
+    bed_lazy = scan_bed(in_path)
 
-    Processes one chromosome at a time. The interval join has fanout
-    (~3-5× input rows in the intermediate); per-chromosome iteration keeps
-    peak memory bounded to the largest single chromosome's join result.
-    """
-    print(f"\n→ {in_path}", file=sys.stderr)
-    cols, dtypes, has_fp = _detect_input_layout(in_path)
-    if not has_fp:
-        print("  WARNING: input has no FP-corrected column; output will leave "
-              "fp_adjusted_mod_percent empty.", file=sys.stderr)
+    # One pass gives both the contig list and the per-contig input counts,
+    # which is what makes the dropped-site accounting below possible.
+    per_chrom = bed_lazy.group_by("chrom").len().collect()
+    input_counts = dict(per_chrom.iter_rows())
+    total_in = sum(input_counts.values())
+    print(f"  {total_in:,} input sites on {len(input_counts)} contigs",
+          file=sys.stderr)
 
-    bed_lazy = pl.scan_csv(
-        in_path, separator="\t", has_header=False,
-        new_columns=cols, schema_overrides=dtypes,
-        low_memory=True,
-    )
+    feat_by_chrom = {
+        key[0]: part
+        for key, part in features.partition_by("chrom", as_dict=True).items()
+    }
 
-    bed_chroms = bed_lazy.select("chrom").unique().collect()["chrom"].to_list()
-    print(f"  {len(bed_chroms)} chromosomes in input", file=sys.stderr)
+    shared = sorted(set(input_counts) & set(feat_by_chrom))
+    absent = sorted(set(input_counts) - set(feat_by_chrom))
+    if absent:
+        n_absent = sum(input_counts[c] for c in absent)
+        print(f"  {len(absent)} contigs absent from the GTF (decoys, unplaced): "
+              f"{n_absent:,} sites dropped", file=sys.stderr)
 
-    # Partition features by chromosome (eager — features are small).
-    # partition_by returns a dict keyed by tuple in polars 1.x.
-    feat_parts: dict = features.partition_by("chrom", as_dict=True)
-    # Normalize keys: polars 1.x returns tuple keys, older versions string.
-    feat_by_chrom = {}
-    for k, v in feat_parts.items():
-        key = k[0] if isinstance(k, tuple) else k
-        feat_by_chrom[key] = v
-
-    # Write the header first; per-chromosome results get appended.
     with open(out_path, "w") as outf:
         outf.write("\t".join(OUTPUT_HEADER) + "\n")
 
     feature_counts: dict[str, int] = {}
     total_out = 0
-
-    # Only iterate chromosomes that exist in BOTH the BED and the GTF.
-    # The BED has decoys/unplaced contigs (~74 chrs); GTF has 25. The rest
-    # would have empty intersections.
-    shared_chroms = sorted(set(bed_chroms) & set(feat_by_chrom.keys()))
-    skipped_chroms = sorted(set(bed_chroms) - set(feat_by_chrom.keys()))
-    if skipped_chroms:
-        print(f"  skipping {len(skipped_chroms)} chromosomes absent from GTF "
-              f"(decoys/unplaced): {skipped_chroms[:5]}"
-              + (' ...' if len(skipped_chroms) > 5 else ''),
-              file=sys.stderr)
-
-    for i, chrom in enumerate(shared_chroms, 1):
-        feat_chrom = feat_by_chrom[chrom]
-        if feat_chrom.height == 0:
-            continue
-
-        bed_chunk = bed_lazy.filter(pl.col("chrom") == chrom)
-        if not has_fp:
-            bed_chunk = bed_chunk.with_columns(
-                pl.lit(None, dtype=pl.Float32).alias("fp_adjusted_mod_percent")
-            )
-        bed_chunk = bed_chunk.select(KEEP_BED_COLS)
-
-        # Polars 1.40: no engine= kwarg; the new streaming engine is opt-in
-        # via new_streaming=True. Eager collect is fine for one-chrom chunks.
-        annotated = annotate_one_chrom(bed_chunk, feat_chrom).collect()
-
+    for i, chrom in enumerate(shared, 1):
+        annotated = annotate_one_chrom(
+            bed_lazy.filter(pl.col("chrom") == chrom), feat_by_chrom[chrom]
+        )
         total_out += annotated.height
-        for row in annotated.group_by("feature_type").len().iter_rows():
-            label, n = row
+        for label, n in annotated.group_by("feature_type").len().iter_rows():
             feature_counts[label] = feature_counts.get(label, 0) + n
-
         with open(out_path, "ab") as outf:
             annotated.write_csv(outf, separator="\t", include_header=False)
+        print(f"  [{i}/{len(shared)}] {chrom}: {annotated.height:,} of "
+              f"{input_counts[chrom]:,} annotated", file=sys.stderr)
 
-        print(f"  [{i}/{len(shared_chroms)}] {chrom}: "
-              f"{annotated.height:,} annotated",
-              file=sys.stderr)
-
-    print(f"\n  TOTAL: {total_out:,} annotated rows",
+    dropped = total_in - total_out
+    pct = 100 * dropped / total_in if total_in else 0.0
+    print(f"\n  {total_out:,} annotated, {dropped:,} dropped ({pct:.1f}%)",
           file=sys.stderr)
+    print("  Dropped sites overlap no exon, CDS, UTR or codon feature: they "
+          "are intronic, intergenic, or on a contig absent from the GTF.",
+          file=sys.stderr)
+    print("  Downstream counts are therefore over annotated exonic sites, "
+          "not all called sites.", file=sys.stderr)
     for label in sorted(feature_counts):
         print(f"    {label:18s} {feature_counts[label]:>12,}", file=sys.stderr)
-    print(f"  → {out_path}", file=sys.stderr)
+    print(f"  -> {out_path}", file=sys.stderr)
 
 
-# ---------------------------------------------------------------------------
-# Driver
-# ---------------------------------------------------------------------------
 
+# CLI
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[1])
-    p.add_argument("-g", "--gtf", required=True, help="GENCODE GTF annotation")
-    p.add_argument(
-        "-i", "--input", nargs="+", required=True,
-        help="modkit pileup BED file(s). FP-corrected variants are accepted.",
+    p = argparse.ArgumentParser(
+        description="Annotate FP-corrected modkit bedMethyl files with GENCODE features."
     )
-    p.add_argument(
-        "-o", "--output-dir", default="annotated",
-        help="output directory (default: ./annotated)",
-    )
-    p.add_argument(
-        "--cache",
-        help="parquet path for the GTF feature cache. "
-             "Defaults to <gtf>.features.v3_polars.parquet beside the GTF.",
-    )
-    p.add_argument(
-        "--force", action="store_true",
-        help="re-annotate even if the output file already exists.",
-    )
+    p.add_argument("-g", "--gtf", required=True, help="GENCODE GTF")
+    p.add_argument("-i", "--input", nargs="+", required=True,
+                   help="FP-corrected modkit bedMethyl file(s)")
+    p.add_argument("-o", "--output-dir", default="annotated", help="output directory")
+    p.add_argument("--cache", help="parquet cache for the parsed GTF features")
+    p.add_argument("--force", action="store_true",
+                   help="re-annotate even if the output exists")
     args = p.parse_args()
 
-    print(f"polars {pl.__version__}, threads: {pl.thread_pool_size()}",
-          file=sys.stderr)
-
+    print(f"polars {pl.__version__}, threads {pl.thread_pool_size()}", file=sys.stderr)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    CACHE_VERSION = "v3_polars"
     cache_path = args.cache or (
         f"{Path(args.gtf).with_suffix('')}.features.{CACHE_VERSION}.parquet"
     )
-
     if os.path.exists(cache_path):
-        print(f"loading feature cache from {cache_path}", file=sys.stderr)
+        print(f"feature cache: {cache_path}", file=sys.stderr)
         features = pl.read_parquet(cache_path)
     else:
         features = build_features_df(args.gtf)
-        print(f"caching features to {cache_path}", file=sys.stderr)
         features.write_parquet(cache_path, compression="zstd")
+        print(f"cached features: {cache_path}", file=sys.stderr)
+    features = add_priority(features)
 
     rc = 0
     for bed in args.input:
@@ -446,18 +340,15 @@ def main() -> int:
             print(f"missing input: {bed}", file=sys.stderr)
             rc = 1
             continue
-        out_path = os.path.join(
-            args.output_dir, f"{Path(bed).stem}.annotated.tsv",
-        )
+        out_path = os.path.join(args.output_dir, f"{Path(bed).stem}.annotated.tsv")
         if os.path.exists(out_path) and not args.force:
-            print(f"skipping (exists): {out_path} — use --force to overwrite",
+            print(f"exists, skipping: {out_path}  (--force to overwrite)",
                   file=sys.stderr)
             continue
         try:
             annotate_file(bed, features, out_path)
         except Exception as e:
             print(f"failed on {bed}: {e}", file=sys.stderr)
-            import traceback
             traceback.print_exc(file=sys.stderr)
             rc = 1
     return rc
@@ -465,4 +356,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-    

@@ -1,30 +1,30 @@
 #!/bin/bash
-# =============================================================================
+
 # downsample_modkit_fp.sbatch
-# =============================================================================
-# Two-stage SLURM workflow for coverage-normalized modification analysis.
+# Coverage-normalised modification calling, in two stages.
 #
-# Stage 1 (preflight)  count reads in each input BAM, compute the
-#                      95%-of-minimum target, write a manifest.
+#   STAGE=preflight  count reads per BAM, compute the 95%-of-minimum target,
+#                    write a manifest (including the depth tag used in every
+#                    output filename).
+#   STAGE=array      per BAM: downsample, derive per-base filter thresholds,
+#                    modkit pileup, IVT false-positive correction.
 #
-# Stage 2 (array)      per BAM: downsample, modkit sample-probs to derive
-#                      per-base filter thresholds (floored at 0.70),
-#                      modkit pileup with those thresholds, then IVT-based
-#                      FP correction.
+#   MODE=per_replicate   (6 BAMs)
+#   MODE=cross_condition (3 BAMs)
 #
-# Modes:    MODE=per_replicate   (6 BAMs)
-#           MODE=cross_condition (3 BAMs)
-# Stages:   STAGE=preflight | STAGE=array
+# Reference paths, the IVT error table, the FP-correction script and its flags
+# are read from config.py.
+#
+# mkdir -p logs before submitting; --output cannot create its own directory.
 #
 # Example:
-#   sbatch --export=ALL,MODE=per_replicate,STAGE=preflight \
+#   sbatch --export=ALL,MODE=cross_condition,STAGE=preflight \
 #          --time=00:30:00 --cpus-per-task=8 --mem=8G \
 #          downsample_modkit_fp.sbatch
-#   # then, after manifest is written:
-#   sbatch --export=ALL,MODE=per_replicate,STAGE=array \
-#          --array=0-5 --time=08:00:00 --cpus-per-task=64 --mem=128G \
+#   sbatch --export=ALL,MODE=cross_condition,STAGE=array --array=0-2 \
+#          --time=08:00:00 --cpus-per-task=64 --mem=128G \
 #          downsample_modkit_fp.sbatch
-# =============================================================================
+
 
 #SBATCH --job-name=downsample_modkit
 #SBATCH --output=logs/downsample_%x_%A_%a.log
@@ -32,46 +32,65 @@
 
 set -euo pipefail
 
-# --- Env ---------------------------------------------------------------------
+# Env
 set +u
 source ~/.bashrc
 eval "$(mamba shell hook --shell bash)"
 mamba activate bioinf_tools
 set -u
 
-# --- Validate mode + stage ---------------------------------------------------
+# Validate mode + stage
 : "${MODE:?Set MODE=per_replicate or MODE=cross_condition via --export}"
 : "${STAGE:?Set STAGE=preflight or STAGE=array via --export}"
 case "$MODE" in per_replicate|cross_condition) ;; *) echo "Bad MODE: $MODE" >&2; exit 2 ;; esac
 case "$STAGE" in preflight|array) ;; *) echo "Bad STAGE: $STAGE" >&2; exit 2 ;; esac
 
-# --- Tools and references ----------------------------------------------------
-MODKIT=/projects/Genometechlab/andrew/process_pod5_scripts/tools/modkit/modkit
-REFERENCE=/projects/Genometechlab/referenceFastaFiles/human/genome/GCA_000001405.15_GRCh38_no_alt_analysis_set.fa
-IVT_ERROR_TABLE=/scratch/stein.an/NEW_FADIA_REPLICATES/gIVT/error_tables/GM12878_genomic_IVT_refmatch_9mer_all_threshold.dorado_1.0.tsv.gz
-FP_CORRECTION_SCRIPT=/scratch/stein.an/NEW_FADIA_REPLICATES/gIVT/IVT_fp_correction.py
+# Read shared settings from config.py
+# Single python invocation emitting shell assignments, so no path or flag is
+# typed twice across the repository.
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+CONFIG_ENV="$(mktemp)"
+trap 'rm -f "$CONFIG_ENV"' EXIT
 
-for tool in "$MODKIT" "$REFERENCE" "$IVT_ERROR_TABLE" "$FP_CORRECTION_SCRIPT"; do
-    [[ -e "$tool" ]] || { echo "FATAL: required tool/file missing: $tool" >&2; exit 1; }
+python3 - "$REPO_DIR" > "$CONFIG_ENV" <<'PY'
+import shlex, sys
+sys.path.insert(0, sys.argv[1])
+import config
+
+def emit(name, value):
+    print(f"{name}={shlex.quote(str(value))}")
+
+emit("REFERENCE", config.REFERENCE_FA)
+emit("IVT_ERROR_TABLE", config.IVT_ERROR_TABLE)
+emit("FP_CORRECTION_SCRIPT", config.FP_CORRECTION_SCRIPT)
+emit("ANALYSIS_ROOT", config.ROOT)
+emit("FP_FLAGS", " ".join(config.FP_CORRECTION_FLAGS))
+PY
+
+# shellcheck disable=SC1090
+source "$CONFIG_ENV"
+MODKIT="${MODKIT:-/projects/Genometechlab/andrew/process_pod5_scripts/tools/modkit/modkit}"
+
+for required in "$MODKIT" "$REFERENCE" "$IVT_ERROR_TABLE" "$FP_CORRECTION_SCRIPT"; do
+    [[ -e "$required" ]] || { echo "FATAL: missing: $required" >&2; exit 1; }
 done
 
-# --- Paths -------------------------------------------------------------------
-ROOT=/scratch/stein.an/Final_Fadia_Analysis
-OUT_BASE="$ROOT/downsampled/$MODE"
+# Paths
+OUT_BASE="$ANALYSIS_ROOT/downsampled/$MODE"
 MANIFEST="$OUT_BASE/manifest.tsv"
 mkdir -p "$OUT_BASE/bam" "$OUT_BASE/pileup" "$OUT_BASE/fp_corrected" \
          "$OUT_BASE/sample_probs" logs
 
-# --- Input BAM lists ---------------------------------------------------------
+# Input BAM lists
 declare -a INPUT_BAMS SHORT_NAMES
 if [[ "$MODE" == "per_replicate" ]]; then
     INPUT_BAMS=(
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/CTRL/bam/CTRL_replicate1_dorado_1.4.0_8_mods_GCA_no_alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/CTRL/bam/04_28_26_CTRL_replicate2_dorado_1.4.0_8_mods_GRCh38_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL3/bam/METTL3_replicate1_dorado_1.4.0_8_mods_gca_no_alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL3/bam/04_28_26_METTL3.dorado_1.4.0.sup.8mod.moves.polya_gca.no.alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL14/bam/METTL14_replicate1_dorado_1.4.0_8_mods_gca.no.alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL14/bam/04_28_26_METTL14_replicate2_dorado_1.4.0_8_mods_gca.no.alt_sorted_filtered.bam"
+      "</path/to/CTRL_replicate1_minion_sorted_filtered.bam>"
+      "</path/to/CTRL_replicate2_promethion_sorted_filtered.bam>"
+      "</path/to/METTL3_replicate1_minion_sorted_filtered.bam>"
+      "</path/to/METTL3_replicate2_promethion_sorted_filtered.bam>"
+      "</path/to/METTL14_replicate1_minion_sorted_filtered.bam>"
+      "</path/to/METTL14_replicate2_promethion_sorted_filtered.bam>"
     )
     SHORT_NAMES=(
       "ctrl_rep1_minion"     "ctrl_rep2_promethion"
@@ -80,22 +99,21 @@ if [[ "$MODE" == "per_replicate" ]]; then
     )
 else
     INPUT_BAMS=(
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/CTRL/bam/CTRL_combined_dorado.1.4.0.8.mods_gca.no.alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL3/bam/METTL3_combined_dorado.1.4.0.8.mods_gca.no.alt_sorted_filtered.bam"
-      "/scratch/stein.an/NEW_FADIA_REPLICATES/METTL14/bam/METTL14_combined_dorado.1.4.0.8.mods_gca.no.alt_sorted_filtered.bam"
+      "</path/to/CTRL_combined_sorted_filtered.bam>"
+      "</path/to/METTL3_combined_sorted_filtered.bam>"
+      "</path/to/METTL14_combined_sorted_filtered.bam>"
     )
-    SHORT_NAMES=( "ctrl_merged" "mettl3_merged" "mettl14_merged" )
+    SHORT_NAMES=( "ctrl" "mettl3" "mettl14" )
 fi
 for b in "${INPUT_BAMS[@]}"; do
     [[ -f "$b" ]] || { echo "MISSING INPUT BAM: $b" >&2; exit 1; }
 done
 
 
-# ============================================================================
+
 # STAGE 1: PREFLIGHT
-# ============================================================================
 if [[ "$STAGE" == "preflight" ]]; then
-    echo "[preflight] $MODE: counting reads in ${#INPUT_BAMS[@]} BAMs..."
+    echo "[preflight] $MODE: counting reads in ${#INPUT_BAMS[@]} BAMs"
     declare -a COUNTS
     for i in "${!INPUT_BAMS[@]}"; do
         n=$(samtools view -c -F 2308 -@ "$SLURM_CPUS_PER_TASK" "${INPUT_BAMS[$i]}")
@@ -104,41 +122,46 @@ if [[ "$STAGE" == "preflight" ]]; then
     done
 
     MIN_COUNT=$(printf "%s\n" "${COUNTS[@]}" | sort -n | head -1)
-    TARGET=$(python3 -c "print(int(0.95 * $MIN_COUNT))")
-    echo "[preflight] min=$MIN_COUNT, target (95%) = $TARGET"
+    read -r TARGET DEPTH_TAG < <(python3 -c "
+target = int(0.95 * $MIN_COUNT)
+print(target, f'down{target/1e6:.1f}M')")
+    echo "[preflight] min=$MIN_COUNT  target=$TARGET  depth tag=$DEPTH_TAG"
 
+    # DEPTH_TAG goes in the manifest so the array stage cannot derive a
+    # different one. It must match DEPTH in config.py for the notebooks to
+    # find these files.
     : > "$MANIFEST"
     for i in "${!INPUT_BAMS[@]}"; do
         n="${COUNTS[$i]}"
         FRAC=$(python3 -c "print(f'{$TARGET / $n:.6f}')")
-        printf "%s\t%s\t%s\t%s\t%s\n" \
-            "${SHORT_NAMES[$i]}" "${INPUT_BAMS[$i]}" "$n" "$TARGET" "$FRAC" \
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n" \
+            "${SHORT_NAMES[$i]}" "${INPUT_BAMS[$i]}" "$n" "$TARGET" "$FRAC" "$DEPTH_TAG" \
             >> "$MANIFEST"
     done
 
     echo "[preflight] manifest:"
     column -t -s$'\t' "$MANIFEST"
-    echo ""
-    echo "[preflight] Submit stage 2 with:"
+    echo
+    echo "[preflight] set DEPTH = \"$DEPTH_TAG\" in config.py, then submit:"
     echo "  sbatch --export=ALL,MODE=$MODE,STAGE=array \\"
     echo "         --array=0-$((${#INPUT_BAMS[@]} - 1)) \\"
     echo "         --time=08:00:00 --cpus-per-task=64 --mem=128G \\"
-    echo "         $(basename "$0")"
+    echo "         $(basename "${BASH_SOURCE[0]}")"
     exit 0
 fi
 
 
-# ============================================================================
+
 # STAGE 2: ARRAY TASK (one BAM per task)
-# ============================================================================
 [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]] || { echo "STAGE=array requires --array" >&2; exit 1; }
 [[ -f "$MANIFEST" ]] || { echo "Manifest not found: $MANIFEST" >&2; exit 1; }
 
 LINE=$((SLURM_ARRAY_TASK_ID + 1))
-IFS=$'\t' read -r SHORT_NAME INPUT_BAM INPUT_COUNT TARGET FRAC < <(sed -n "${LINE}p" "$MANIFEST")
-[[ -n "$SHORT_NAME" ]] || { echo "Manifest line $LINE empty" >&2; exit 1; }
+IFS=$'\t' read -r SHORT_NAME INPUT_BAM INPUT_COUNT TARGET FRAC DEPTH_TAG \
+    < <(sed -n "${LINE}p" "$MANIFEST")
+[[ -n "${DEPTH_TAG:-}" ]] || { echo "Manifest line $LINE malformed" >&2; exit 1; }
 
-echo "[$(date)] task=$SLURM_ARRAY_TASK_ID  name=$SHORT_NAME"
+echo "[$(date)] task=$SLURM_ARRAY_TASK_ID  name=$SHORT_NAME  depth=$DEPTH_TAG"
 echo "  input=$INPUT_BAM"
 echo "  input_count=$INPUT_COUNT  target=$TARGET  fraction=$FRAC"
 
@@ -146,90 +169,78 @@ N_THREADS=$SLURM_CPUS_PER_TASK
 N_IO_THREADS=$(( N_THREADS / 4 ))
 [[ $N_IO_THREADS -lt 1 ]] && N_IO_THREADS=1
 
-DOWN_BAM="$OUT_BASE/bam/${SHORT_NAME}.downsampled.bam"
-SP_DIR="$OUT_BASE/sample_probs/${SHORT_NAME}"
+# Filenames carry the depth tag so a downsampled file can never be mistaken
+# for a full-depth one, which has happened.
+STEM="${SHORT_NAME}_${DEPTH_TAG}"
+DOWN_BAM="$OUT_BASE/bam/${STEM}.bam"
+SP_DIR="$OUT_BASE/sample_probs/${STEM}"
 SP_THRESHOLDS="$SP_DIR/thresholds.tsv"
-THRESHOLDS_DERIVED="$OUT_BASE/sample_probs/${SHORT_NAME}.thresholds_used.tsv"
-PILEUP_BED="$OUT_BASE/pileup/${SHORT_NAME}.pileup.bed"
-PILEUP_LOG="$OUT_BASE/pileup/${SHORT_NAME}.pileup.log"
-FP_BED="$OUT_BASE/fp_corrected/${SHORT_NAME}.pileup.fp.bed"
+THRESHOLDS_AUDIT="$OUT_BASE/sample_probs/${STEM}.thresholds_used.tsv"
+PILEUP_BED="$OUT_BASE/pileup/${STEM}.pileup.bed"
+PILEUP_LOG="$OUT_BASE/pileup/${STEM}.pileup.log"
+FP_BED="$OUT_BASE/fp_corrected/${STEM}.pileup.fp.bed"
 
 
-# --- 1. Downsample with samtools view -s, sort, verify ----------------------
-# Compute total SLURM memory budget in MB (for samtools sort -m).
-# SLURM_MEM_PER_NODE is in MB when --mem is specified; fall back to 128 GB.
+# Downsample, sort, verify
 SLURM_MEM_MB="${SLURM_MEM_PER_NODE:-131072}"
 
 if [[ ! -s "$DOWN_BAM" ]]; then
-    echo "[1/4] downsampling..."
-    # samtools view -s SEED.FRACTION: integer part is seed, fractional part is
-    # keep probability. Encoding 42 + FRAC into the required format here.
-    SEED_FRAC=$(python3 -c "print(f'42.{int(round(($FRAC) * 1e6)):06d}')")
+    echo "[1/4] downsampling"
+
+    # samtools view -s SEED.FRACTION: integer part is the seed, fractional
+    # part the keep probability. A FRAC of 1.0 would produce seven fractional
+    # digits and be misread as 0.1, so refuse it rather than silently
+    # over-downsampling tenfold.
+    awk -v f="$FRAC" 'BEGIN { exit !(f > 0 && f < 1) }' \
+        || { echo "FATAL: FRAC=$FRAC must be in (0,1)" >&2; exit 1; }
+    SEED_FRAC=$(python3 -c "print(f'42.{int(round($FRAC * 1e6)):06d}')")
     echo "  samtools view -s $SEED_FRAC"
 
-    # samtools sort temp dir: this cluster has TMP_DISK=0 on every node, so
-    # the default $TMPDIR points at a tiny system tmpfs that fills up during
-    # merge of a multi-GB BAM. Explicitly point sort's temp files at our
-    # output directory on the project filesystem.
-    SORT_TMP="${OUT_BASE}/bam/sort_tmp.${SHORT_NAME}"
-    rm -rf "$SORT_TMP"
-    mkdir -p "$SORT_TMP"
+    # This cluster reports TMP_DISK=0, so the default TMPDIR is a small tmpfs
+    # that fills during the sort merge. Point sort at the project filesystem.
+    SORT_TMP="$OUT_BASE/bam/sort_tmp.${STEM}"
+    rm -rf "$SORT_TMP"; mkdir -p "$SORT_TMP"
 
-    # Per-thread sort memory: reserve ~16 GB for everything else, divide
-    # the rest across threads. Total: N_THREADS * SORT_MEM_PER_THREAD.
     SORT_MEM_PER_THREAD=$(python3 -c "
 mb = $SLURM_MEM_MB
-reserve = 16 * 1024
-per = max(512, (mb - reserve) // $N_THREADS)
-print(f'{per}M')")
-    echo "  sort tmp=$SORT_TMP, mem/thread=$SORT_MEM_PER_THREAD"
+print(f'{max(512, (mb - 16 * 1024) // $N_THREADS)}M')")
+    echo "  sort tmp=$SORT_TMP  mem/thread=$SORT_MEM_PER_THREAD"
 
-    # Capture exit codes from each side of the pipe so we know which failed.
-    set +e
-    samtools view -bh -@ "$N_THREADS" -s "$SEED_FRAC" "$INPUT_BAM" \
-        | samtools sort -@ "$N_THREADS" \
-                        -m "$SORT_MEM_PER_THREAD" \
-                        -T "$SORT_TMP/sort" \
-                        -o "$DOWN_BAM" -
-    PIPE_CODES=("${PIPESTATUS[@]}")
-    set -e
+    # pipefail plus an explicit temp output means a failure anywhere in the
+    # pipe leaves no partial BAM behind.
+    if ! samtools view -bh -@ "$N_THREADS" -s "$SEED_FRAC" "$INPUT_BAM" \
+        | samtools sort -@ "$N_THREADS" -m "$SORT_MEM_PER_THREAD" \
+                        -T "$SORT_TMP/sort" -o "$DOWN_BAM.partial" -; then
+        echo "  ERROR: downsample pipeline failed" >&2
+        rm -rf "$SORT_TMP" "$DOWN_BAM.partial"
+        exit 1
+    fi
     rm -rf "$SORT_TMP"
 
-    if [[ "${PIPE_CODES[0]}" -ne 0 || "${PIPE_CODES[1]}" -ne 0 ]]; then
-        echo "  ERROR: pipe exit codes: view=${PIPE_CODES[0]} sort=${PIPE_CODES[1]}" >&2
-        rm -f "$DOWN_BAM"
+    if ! samtools quickcheck "$DOWN_BAM.partial"; then
+        echo "  ERROR: $DOWN_BAM.partial truncated or corrupt" >&2
+        rm -f "$DOWN_BAM.partial"
         exit 1
     fi
+    mv "$DOWN_BAM.partial" "$DOWN_BAM"
 
-    # quickcheck verifies the BGZF EOF marker + header. Catches truncation.
-    if ! samtools quickcheck "$DOWN_BAM"; then
-        echo "  ERROR: $DOWN_BAM failed samtools quickcheck (truncated or corrupt)" >&2
-        rm -f "$DOWN_BAM"
-        exit 1
-    fi
-
-    echo "  pipe completed and quickcheck passed, indexing..."
-    if ! samtools index -@ "$N_THREADS" "$DOWN_BAM"; then
-        echo "  BAI index failed, trying CSI..." >&2
-        samtools index -c -@ "$N_THREADS" "$DOWN_BAM"
-    fi
+    echo "  indexing"
+    samtools index -@ "$N_THREADS" "$DOWN_BAM" \
+        || samtools index -c -@ "$N_THREADS" "$DOWN_BAM"
 
     n=$(samtools view -c -F 2308 -@ "$N_THREADS" "$DOWN_BAM")
     diff_pct=$(python3 -c "print(f'{abs($n - $TARGET) / $TARGET * 100:.2f}')")
-    echo "  downsampled to $n reads (target $TARGET, diff ${diff_pct}%)"
+    echo "  $n reads (target $TARGET, diff ${diff_pct}%)"
 else
-    # Even on the skip path, verify the pre-existing BAM is intact.
-    if ! samtools quickcheck "$DOWN_BAM"; then
-        echo "  ERROR: pre-existing $DOWN_BAM is corrupt; delete it and rerun" >&2
-        exit 1
-    fi
+    samtools quickcheck "$DOWN_BAM" \
+        || { echo "ERROR: existing $DOWN_BAM is corrupt; delete and rerun" >&2; exit 1; }
     echo "[1/4] skip - $DOWN_BAM exists and passes quickcheck"
 fi
 
 
-# --- 2. modkit modbam sample-probs to derive per-base filter thresholds ------
+# Derive per-base filter thresholds
 if [[ ! -s "$SP_THRESHOLDS" ]]; then
-    echo "[2/4] modkit modbam sample-probs (deriving per-base thresholds)..."
+    echo "[2/4] modkit modbam sample-probs"
     mkdir -p "$SP_DIR"
     "$MODKIT" modbam sample-probs \
         --sampling-frac 0.10 \
@@ -242,8 +253,7 @@ if [[ ! -s "$SP_THRESHOLDS" ]]; then
         "$DOWN_BAM"
 
     if [[ ! -s "$SP_THRESHOLDS" ]]; then
-        echo "FATAL: sample-probs did not produce $SP_THRESHOLDS" >&2
-        echo "Contents of $SP_DIR:" >&2
+        echo "FATAL: sample-probs produced no $SP_THRESHOLDS" >&2
         ls -la "$SP_DIR" >&2 || true
         exit 1
     fi
@@ -251,92 +261,57 @@ else
     echo "[2/4] skip - $SP_THRESHOLDS exists"
 fi
 
-# Parse the thresholds.tsv. Newer modkit versions added a `mod_qual` column;
-# we accept any header that contains base/percentile/threshold and ignore
-# anything else. File is whitespace-separated (not necessarily tab).
-python3 - "$SP_THRESHOLDS" "$THRESHOLDS_DERIVED" <<'PY'
+# One parser: it writes the audit file and prints the threshold arguments,
+# which are captured here.
+THRESHOLD_ARGS=$(python3 - "$SP_THRESHOLDS" "$THRESHOLDS_AUDIT" <<'PY'
 import sys
 
-sp_path, out_path = sys.argv[1], sys.argv[2]
+sp_path, audit_path = sys.argv[1], sys.argv[2]
 FLOOR = 0.70
 
 with open(sp_path) as f:
-    raw_rows = [line.rstrip("\n") for line in f if line.strip()]
+    rows = [line.rstrip("\n") for line in f if line.strip()]
+if not rows:
+    sys.exit(f"FATAL: {sp_path} is empty")
 
-if not raw_rows:
-    print(f"FATAL: {sp_path} is empty", file=sys.stderr)
-    sys.exit(1)
-
-# Whitespace-split each row (handles tab- or space-separated).
-header = raw_rows[0].split()
-data = [r.split() for r in raw_rows[1:]]
-
-required = {"base", "percentile", "threshold"}
-missing = required - set(header)
+header = rows[0].split()
+required = ("base", "percentile", "threshold")
+missing = [c for c in required if c not in header]
 if missing:
-    print(f"FATAL: thresholds.tsv missing required columns {missing}", file=sys.stderr)
-    print(f"  header parsed as: {header!r}", file=sys.stderr)
-    sys.exit(1)
-
-# Column index map. Any extra columns (e.g. mod_qual) are ignored.
-idx = {col: header.index(col) for col in required}
+    sys.exit(f"FATAL: {sp_path} missing columns {missing}; header was {header!r}")
+idx = {c: header.index(c) for c in required}
 
 thresholds = {}
-for r in data:
-    if len(r) < len(header):
+for row in rows[1:]:
+    fields = row.split()
+    if len(fields) < len(header):
         continue
-    base = r[idx["base"]]
-    pct  = r[idx["percentile"]]
-    val  = r[idx["threshold"]]
-    if pct != "10" or base not in "ACGT":
+    base = fields[idx["base"]]
+    if fields[idx["percentile"]] != "10" or base not in "ACGT":
         continue
-    raw = float(val)
+    raw = float(fields[idx["threshold"]])
     thresholds[base] = (raw, max(raw, FLOOR))
 
-missing_bases = [b for b in "ACGT" if b not in thresholds]
-if missing_bases:
-    print(f"FATAL: no percentile=10 rows for bases: {missing_bases}", file=sys.stderr)
-    sys.exit(1)
+absent = [b for b in "ACGT" if b not in thresholds]
+if absent:
+    sys.exit(f"FATAL: no percentile=10 rows for bases {absent}")
 
-# Write the audit file.
-with open(out_path, "w") as f:
+with open(audit_path, "w") as f:
     f.write("base\traw_p10\tused\tfloored\n")
     for b in "ACGT":
         raw, used = thresholds[b]
         f.write(f"{b}\t{raw:.7f}\t{used:.7f}\t{'yes' if used > raw else 'no'}\n")
 
-# stdout: the threshold args to feed back to bash.
-print(' '.join(f"{b}:{thresholds[b][1]:.7f}" for b in "ACGT"))
-PY
-
-# Re-derive the threshold string (same parser, idempotent).
-THRESHOLD_ARGS=$(python3 - "$SP_THRESHOLDS" <<'PY'
-import sys
-FLOOR = 0.70
-with open(sys.argv[1]) as f:
-    raw_rows = [line.rstrip("\n") for line in f if line.strip()]
-header = raw_rows[0].split()
-data = [r.split() for r in raw_rows[1:]]
-idx = {col: header.index(col) for col in ("base", "percentile", "threshold")}
-th = {}
-for r in data:
-    if len(r) < len(header):
-        continue
-    base, pct, val = r[idx["base"]], r[idx["percentile"]], r[idx["threshold"]]
-    if pct != "10" or base not in "ACGT":
-        continue
-    th[base] = max(float(val), FLOOR)
-print(' '.join(f"{b}:{th[b]:.7f}" for b in "ACGT"))
+print(" ".join(f"{b}:{thresholds[b][1]:.7f}" for b in "ACGT"))
 PY
 )
-echo "  filter thresholds (floored at 0.70): $THRESHOLD_ARGS"
+echo "  thresholds (floored at 0.70): $THRESHOLD_ARGS"
+echo "  audit: $THRESHOLDS_AUDIT"
 
 
-# --- 3. modkit pileup --------------------------------------------------------
+# modkit pileup
 if [[ ! -s "$PILEUP_BED" ]]; then
-    echo "[3/4] modkit pileup..."
-    # Expand "A:0.7 C:0.8 G:0.9 T:0.7" into separate --filter-threshold args.
-    # shellcheck disable=SC2206
+    echo "[3/4] modkit pileup"
     FILTER_FLAGS=()
     for pair in $THRESHOLD_ARGS; do
         FILTER_FLAGS+=( --filter-threshold "$pair" )
@@ -352,28 +327,29 @@ if [[ ! -s "$PILEUP_BED" ]]; then
         --preload-references \
         --log-filepath "$PILEUP_LOG" \
         "$DOWN_BAM" "$PILEUP_BED"
-    n=$(wc -l < "$PILEUP_BED")
-    echo "  pileup wrote $n lines"
+    echo "  wrote $(wc -l < "$PILEUP_BED") lines"
 else
     echo "[3/4] skip - $PILEUP_BED exists"
 fi
 
 
-# --- 4. IVT FP correction ----------------------------------------------------
+# IVT false-positive correction
 if [[ ! -s "$FP_BED" ]]; then
-    echo "[4/4] IVT FP correction..."
+    echo "[4/4] IVT FP correction"
+    # --min_coverage passed explicitly: the script defaults to 1, which drops
+    # zero-coverage rows whether or not you asked for a coverage filter.
+    # shellcheck disable=SC2086
     python "$FP_CORRECTION_SCRIPT" \
         --modkit "$PILEUP_BED" \
         --errortable "$IVT_ERROR_TABLE" \
         --reference "$REFERENCE" \
-        --valid_only \
-        --filter_kmer \
-        --filter_mismatch \
-        --outpath "$FP_BED"
-    n=$(wc -l < "$FP_BED")
-    echo "  FP-corrected wrote $n lines"
+        --min_coverage 1 \
+        $FP_FLAGS \
+        --outpath "$FP_BED.partial"
+    mv "$FP_BED.partial" "$FP_BED"
+    echo "  wrote $(wc -l < "$FP_BED") lines"
 else
     echo "[4/4] skip - $FP_BED exists"
 fi
 
-echo "[$(date)] DONE  $SHORT_NAME  ->  $FP_BED"
+echo "[$(date)] DONE  $STEM  ->  $FP_BED"
